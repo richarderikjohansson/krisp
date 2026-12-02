@@ -128,7 +128,9 @@ class WaspamRetrieve:
         @pyarts.workspace.arts_agenda(ws=self.ws, set_agenda=True)
         def sensor_response_agenda(ws):
             ws.AntennaOff()
+
             ws.sensor_responseInit(sensor_norm=1)
+            # ws.sensor_responseAntenna(sensor_norm=1)
             ws.sensor_responseBackend(sensor_norm=1)
 
         n = len(self.meas.f)
@@ -142,10 +144,17 @@ class WaspamRetrieve:
         self.ws.sensor_response_dlos_grid = [
             self.config["sensor"]["sensor_response_dlos_grid"]]
 
-        # -- CHECK THIS: Might be to simple
         self.ws.f_grid = np.linspace(fs - res, fe + res, n)
         self.ws.sensor_pos = [[self.config["sensor"]["sensor_pos"]]]
         self.ws.sensor_los = [[self.config["sensor"]["sensor_los"]]]
+        self.ws.mblock_dlos = self.ws.sensor_los
+
+        self.ws.antenna_responseGaussianConstant(
+            fwhm=3.5,
+            grid_width=7.0,
+            grid_npoints=41,
+            do_2d=0
+        )
         self.ws.sensor_response_agenda.value.execute(self.ws)
         self.logger.info("Successfully set sensor variables in arts")
 
@@ -163,7 +172,7 @@ class WaspamRetrieve:
             ws.VectorAddElementwise(ws.yf, ws.yf, ws.y_baseline)
             ws.jacobianAdjustAndTransform()
 
-        sigma = self.meas.sx_diag
+        sigma = self.meas.sx_diag[::-1]
         self.ws.retrievalAddAbsSpecies(
             species="H2O-161",
             covmat_block=pyarts.arts.Sparse(np.diag(sigma**2)),
@@ -364,8 +373,9 @@ class WaspamRetrieve:
             "start_cost": diagnostics[1],
             "end_cost": diagnostics[2],
             "end_ycost": diagnostics[3],
-            "iterations": diagnostics[4],
+            "oem_iterations": diagnostics[4],
             "timestamp": self.meas.mid,
+            "iterations": self.meas.iterations
         }
         for values in self.config.values():
             for k, v in values.items():

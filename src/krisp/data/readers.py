@@ -30,6 +30,7 @@ class WaspamData:
     start: int
     mid: int
     end: int
+    iterations: int
 
 
 class ConfigReader:
@@ -194,6 +195,7 @@ class WaspamReader:
                 start=aux["start"][()],
                 end=aux["end"][()],
                 mid=aux["mid"][()],
+                iterations=aux["iterations"][()]
             )
         return self.data
 

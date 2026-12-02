@@ -17,7 +17,9 @@ class WaspamRetrieveMulti:
         self.blocks = 2
 
     def _load_measurement_and_config(self):
-        self.meas = WaspamReader(fp=self.mfile).load_data()
+        # self.meas = WaspamReader(fp=self.mfile).load_data()
+        self.meas = xr.load_dataset(self.mfile)
+        self.attrs = self.meas.attrs
         self.f_common, self.y3_common, self.y7_common = interp_spec(self.meas)
         self.config = ConfigReader.load(self.cfile)
 
@@ -66,37 +68,38 @@ class WaspamRetrieveMulti:
 
     def _set_atmosphere(self):
 
-        self.ws.xa = self.meas.apriori
-
-        self.ws.p_grid = self.meas.p
+        self.ws.xa = self.meas.apriori.values
+        self.ws.p_grid = self.meas.p.values
         self.ws.lat_grid = np.array([])
         self.ws.lon_grid = np.array([])
         self.ws.AtmRawRead(basename=self.atm)
         self.ws.z_surface = [[self.config["atmosphere"]["z_surface"]]]
         gf_t = set_griddedfield3(
-            pressure=self.meas.p,
+            pressure=self.meas.p.values,
             latitude=0,
             longitude=0,
-            data=self.meas.temperature,
+            data=self.meas.waccm_temperature_interp.values,
         )
         gf_h2o = set_griddedfield3(
-            pressure=self.meas.p,
+            pressure=self.meas.p.values,
             latitude=0,
             longitude=0,
-            data=self.meas.h2o,
+            data=self.meas.waccm_h2o_interp.values,
         )
-        # gf_z = set_griddedfield3(self.meas.p,
-        #                         latitude=0,
-        #                         longitude=0,
-        #                         data=self.meas.z)
+        gf_z = set_griddedfield3(self.meas.p.values,
+                                 latitude=0,
+                                 longitude=0,
+                                 data=self.meas.waccm_z_interp.values)
         self.ws.t_field_raw = gf_t
-        # self.ws.z_field_raw = gf_z
+        self.ws.z_field_raw = gf_z
         self.ws.vmr_field_raw.value[0] = gf_h2o
         self.ws.AtmFieldsCalc(vmr_zeropadding=1)
+        self.ws.t_surface = self.ws.t_field.value[0]
+        self.ws.surface_scalar_reflectivity = [1]
         self.logger.info("Successfully set atmosphere in arts")
 
     def _set_measurement(self):
-        timestamp = self.meas.mid
+        timestamp = self.meas.attrs["mid"]
         dt = datetime.fromtimestamp(timestamp)
         time = pyarts.arts.Time(dt)
         arr_of_time = pyarts.arts.ArrayOfTime(self.blocks, time)
@@ -105,18 +108,20 @@ class WaspamRetrieveMulti:
 
         y_concat = np.concatenate(
             [self.y3_common + offset, self.y7_common + offset])
+        if not np.isfinite(y_concat).all():
+            self.logger.error("Spectra is not finite")
+            return
+
         self.ws.y = y_concat
         self.ws.yf = []
         self.ws.y_baseline = y_concat * 0
-        self.ws.f_backend = self.meas.f
+        self.ws.f_backend = self.f_common
 
         # fill = np.var(self.meas.y[0:100])
         fills = []
         quad3, gauss3, nu03 = make_se_diag(self.f_common, self.y3_common)
         quad7, gauss7, nu07 = make_se_diag(self.f_common, self.y7_common)
         fills = [gauss3, gauss7]
-        # fills = [np.full_like(y, np.var(y[0:100]))
-        #         for y in zip(self.y3_common, self.y7_common)]
         se_diag = np.concatenate(fills)
         import scipy.sparse as sp
 
@@ -129,9 +134,9 @@ class WaspamRetrieveMulti:
 
     def _set_sensor(self):
 
-        n = len(self.meas.f)
-        fe = self.meas.f[-1]
-        fs = self.meas.f[0]
+        n = len(self.f_common)
+        fe = self.f_common[-1]
+        fs = self.f_common[0]
         res = (fe - fs) / n
         self.ws.backend_channel_responseFlat(resolution=res)
         self.ws.sensor_response_pol_grid = np.array(
@@ -157,6 +162,16 @@ class WaspamRetrieveMulti:
             ws.AntennaOff()
             ws.sensor_responseInit(sensor_norm=1)
             ws.sensor_responseBackend(sensor_norm=1)
+
+        # Gaussian beam
+        # self.ws.mblock_dlos = self.ws.sensor_los
+
+        # self.ws.antenna_responseGaussianConstant(
+        #    fwhm=3.5,
+        #    grid_width=7.0,
+        #    grid_npoints=41,
+        #    do_2d=0
+        # )
         self.ws.sensor_response_agenda.value.execute(self.ws)
         self.logger.info("Successfully set sensor variables in arts")
 
@@ -174,14 +189,9 @@ class WaspamRetrieveMulti:
             ws.VectorAddElementwise(ws.yf, ws.yf, ws.y_baseline)
             ws.jacobianAdjustAndTransform()
 
-        p = self.meas.p / 1e2
-        xa = self.meas.apriori
-        sigma = self.meas.sx_diag
-
-        # x = np.linspace(0, len(p), len(p))
-        # scale = 0.1 + (0.6 / (1 + np.exp(-x / 30))) - 0.35
-        # scale = 0.05
-        # sigma = scale * xa
+        p = self.meas.p.values / 1e2
+        sigma = self.meas.sx_diag.values - 0.5e-6
+        # sigma = self.meas.sx_diag.values
 
         sigma = np.array(sigma)
         self.ws.retrievalAddAbsSpecies(
@@ -243,7 +253,6 @@ class WaspamRetrieveMulti:
         n_extra = n_sine + n_poly + 1
 
         self.ws.xa.value = np.append(self.ws.xa.value, np.zeros(n_extra))
-
         self.logger.info("Successfully set retrieval quantities in arts")
 
     def _compute_checks(self):
@@ -288,13 +297,14 @@ class WaspamRetrieveMulti:
             lm_ga_settings=self.config["retrieval"]["lm_ga_settings"],
             display_progress=1,
             max_iter=self.config["retrieval"]["max_iter"],
+            max_start_cost=500,
             verbosity=10,
         )
 
     def _get_catalogue_data(self):
         home = Path.home()
         arts_dir = home / ".cache/arts"
-        month = datetime.fromtimestamp(self.meas.mid).month
+        month = datetime.fromtimestamp(self.meas.attrs["mid"]).month
         match month:
             case 1:
                 atm = "arts-xml-data-2.6.18/planets/Earth/Fascod/subarctic-winter/subarctic-winter"
@@ -325,7 +335,6 @@ class WaspamRetrieveMulti:
         self.atm = str(arts_dir / atm)
 
     def run(self):
-        self._load_measurement_and_config()
         self._get_catalogue_data()
         self._set_defaults()
         self._set_atmosphere()
@@ -340,7 +349,7 @@ class WaspamRetrieveMulti:
     def _save_retrieval(self):
 
         # set path
-        dt = datetime.fromtimestamp(self.meas.mid)
+        dt = datetime.fromtimestamp(self.meas.attrs["mid"])
         dt = dt.isoformat()
         outdir = get_outdir()
 
@@ -349,32 +358,19 @@ class WaspamRetrieveMulti:
 
         # get data from WSV
         n = len(self.ws.p_grid.value)
-        # avk = self.ws.avk.value[0:n, 0:n]
-        # covmat_so = self.ws.covmat_so.value[0:n, 0:n]
-        # covmat_ss = self.ws.covmat_ss.value[0:n, 0:n]
-        # x = self.ws.x.value
-        # q = x[0:n]
-        # qa = self.ws.xa.value[0:n]
-        # jacobian = self.ws.jacobian.value[:, 0:n]
-        # residual = self.ws.y.value - self.ws.yf.value
-        # diagnostics = self.ws.oem_diagnostics.value
-        # dxdy = self.ws.dxdy.value
-        # self.ws.MatrixCreate(name="se_matrix")
-        # self.ws.MatrixFromCovarianceMatrix(
-        #    output=self.ws.se_matrix, input=self.ws.covmat_se)
-        # se = self.ws.se_matrix.value
-        # zgrid = self.ws.z_field.value.flatten()
 
         f = self.ws.f_backend.value.value
         p = self.ws.p_grid.value.value
         y = self.ws.y.value.value.reshape(2, len(f))
         yf = self.ws.yf.value.value.reshape(2, len(f))
+        yb = self.ws.y_baseline.value.value.reshape(2, len(f))
         x = self.ws.x.value.value
         avk = self.ws.avk.value.value
         xa = self.ws.xa.value.value
-        ss_var = self.ws.retrieval_ss.value.value
-        eo_var = self.ws.retrieval_eo.value.value
+        covmat_ss = self.ws.covmat_ss.value.value[0:len(p), 0:len(p)]
+        covmat_so = self.ws.covmat_ss.value.value[0:len(p), 0:len(p)]
         zgrid = self.ws.z_field.value.flatten()
+        diagnostics = self.ws.oem_diagnostics.value
 
         # get for each block
 
@@ -388,14 +384,30 @@ class WaspamRetrieveMulti:
                 "y7": (["f"], y[1]),
                 "yf3": (["f"], yf[0]),
                 "yf7": (["f"], yf[1]),
+                "yb3": (["f"], yb[0]),
+                "yb7": (["f"], yb[1]),
                 "q": (["p"], x[0:len(p)]),
                 "qa": (["p"], xa[0:len(p)]),
                 "avk": (["p", "pk"], avk[0:len(p), 0:len(p)]),
-                "ss_var": (["p"], ss_var[0:len(p)]),
-                "eo_var": (["p"], eo_var[0:len(p)]),
-                "z": (["p"], zgrid)
+                "covmat_ss": (["p", "pk"], covmat_ss),
+                "covmat_so": (["p", "pk"], covmat_so),
+                "z": (["p"], zgrid),
+                "waccm_h2o": (["p"], self.meas.waccm_h2o_interp.values)
             }
         )
+
+        ds.attrs = {
+            "convergence": diagnostics[0],
+            "start_cost": diagnostics[1],
+            "end_cost": diagnostics[2],
+            "end_ycost": diagnostics[3],
+            "oem_iterations": diagnostics[4],
+            "timestamp": self.meas.attrs["mid"],
+            "iterations": self.meas.attrs["iterations"]
+        }
+        for values in self.config.values():
+            for k, v in values.items():
+                ds.attrs[k] = v
         ds.to_netcdf(outpath)
         outpath = Path(outpath)
         self.logger.info(f"Saved retrieval in {outpath}")
@@ -404,7 +416,7 @@ class WaspamRetrieveMulti:
 def get_outdir():
     home = Path.home()
     wp = home / "databear" / "cWASPAM"
-    l2 = wp / "L2" / "multiret"
+    l2 = wp / "L2" / "multipol"
     if not l2.exists():
         l2.mkdir(parents=True)
     return l2
@@ -418,31 +430,31 @@ def interp_spec(data):
     fmax = 22.2428e9
 
     # y3
-    f = data.f3 + scale
+    f = data.f3.values + scale
     mask = (f >= fmin) & (f <= fmax)
-    spectra3 = data.y3
+    spectra3 = data.y3.values
     freq = f.copy()
     corrected3 = spectra3.copy()
     good = ~mask & np.isfinite(spectra3) & np.isfinite(freq)
     corrected3[mask] = np.interp(freq[mask], freq[good], spectra3[good])
-    # corrected3 = corrected3[::-1]
+    corrected3 = corrected3[::-1]
 
     idx = np.argmax(corrected3)
-    df = (data.f3[idx] + scale) - f0
-    f3 = data.f3 + scale - df
+    df = (data.f3.values[idx] + scale) - f0
+    f3 = data.f3.values + scale - df
 
     # y7
-    f = data.f7 + scale
+    f = data.f7.values + scale
     mask = (f >= fmin) & (f <= fmax)
-    spectra7 = data.y7
+    spectra7 = data.y7.values
     freq = f.copy()
     corrected7 = spectra7.copy()
     good = ~mask & np.isfinite(spectra7) & np.isfinite(freq)
     corrected7[mask] = np.interp(freq[mask], freq[good], spectra7[good])
 
     idx = np.argmax(corrected7)
-    df = (data.f7[idx] + scale) - f0
-    f7 = data.f7 + scale - df
+    df = (data.f7.values[idx] + scale) - f0
+    f7 = data.f7.values + scale - df
 
     freq_common = f3
     spec_h_common = corrected3
